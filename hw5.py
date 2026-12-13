@@ -49,8 +49,11 @@ WORKERS = 16        # questions answered at the same time
 # The analyst's first instructions. You may change them, but remember: we
 # grade on another desk, so do not write this desk's house style here.
 INITIAL_INSTRUCTIONS = (
-    "You are an analyst at an equity research desk. You answer questions "
-    "about a company's annual report. Use the table and the text."
+    "You are an analyst at an equity research desk. Answer from the table "
+    "and the notes. If instructions below define the desk's house style, "
+    "follow those formulas exactly. Otherwise choose the reading that the "
+    "question's wording most naturally asks for, and apply it the same way "
+    "to every question of that kind. Do not round."
 )
 
 # The reply format is added after the instructions on every call.
@@ -67,9 +70,140 @@ def answer(llm: Any, instructions: str, item: dict) -> float | None:
     This simple version makes one call. You may change it, e.g. ask for a
     formula and compute it with calc(formula), the provided calculator.
     """
-    reply = ask(llm, instructions + "\n" + ANSWER_FORMAT,
-                item["report"] + "\n\nQUESTION: " + item["question"])
-    return to_float(parse_json(reply).get("answer"))
+    # The calculator, not the model, evaluates the formula. One call only.
+    system = instructions + """
+
+Read the numbers from the table. Apply the house-style rules above.
+Reply with JSON only: {"formula": "<arithmetic>", "answer": <number>}
+formula may use only the table's numbers and + - * / ** ( ) round abs.
+Do not round to fewer than 4 decimal places.
+A percentage is a plain number (12.5 means 12.5%)."""
+    reply = ask(llm, system, item["report"] + "\n\nQUESTION: " + item["question"])
+    data = parse_json(reply)
+    computed = _evaluate_formula(data.get("formula"))
+    if computed is not None:
+        return computed
+    return to_float(data.get("answer"))
+
+
+def _evaluate_formula(formula: Any) -> float | None:
+    """Pull a pure arithmetic expression out of a formula the model annotated."""
+    text = str(formula or "").strip()
+    if not text:
+        return None
+    candidates = [text]
+    if "=" in text:
+        candidates.append(text.split("=")[-1])
+    candidates.extend(re.findall(r"[0-9][0-9,.\s+\-*/()]{2,}", text))
+    for candidate in candidates:
+        if not any(symbol in candidate for symbol in "+-*/"):
+            continue
+        value = calc(candidate)
+        if value is not None:
+            return value
+    return None
+
+
+_KIND_MARKERS = (
+    ("share", "as a share"),
+    ("by how much", "by how much"),
+    ("growth", "growth"),
+    ("average", "average"),
+    ("ratio", "ratio"),
+    ("change", "change"),
+)
+
+
+def _kind(question: str) -> str:
+    text = question.lower()
+    for name, marker in _KIND_MARKERS:
+        if marker in text:
+            return name
+    return "other"
+
+
+def _clean_instructions(text: str) -> str:
+    """The optimizer sometimes wraps the instructions in a fence or a JSON object."""
+    text = str(text or "").strip()
+    fenced = re.search(r"```(?:\w+)?\s*(.*?)```", text, re.S)
+    if fenced:
+        text = fenced.group(1).strip()
+    if text.startswith("{"):
+        parsed = parse_json(text)
+        for key in ("instructions", "new_instructions", "text"):
+            if isinstance(parsed.get(key), str) and parsed[key].strip():
+                return parsed[key].strip()
+    return text
+
+
+def _pick_mistakes(rows: list[dict], limit: int = 6) -> list[dict]:
+    """One short mistake from each kind, so the optimizer does not see ten of one kind."""
+    wrong = [row for row in rows if not row["correct"]]
+    by_kind: dict[str, list[dict]] = {}
+    for row in wrong:
+        by_kind.setdefault(_kind(row["question"]), []).append(row)
+    chosen = []
+    for kind in sorted(by_kind, key=lambda name: -len(by_kind[name])):
+        shortest = min(by_kind[kind], key=lambda row: len(row["report"]))
+        chosen.append(shortest)
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
+def _pick_anchors(rows: list[dict], mistakes: list[dict]) -> list[dict]:
+    """One correct answer for every kind that has no mistake in this sample.
+
+    Otherwise the optimizer writes "keep the old convention" and the formula
+    is never stated.
+    """
+    covered = {_kind(row["question"]) for row in mistakes}
+    by_kind: dict[str, list[dict]] = {}
+    for row in rows:
+        if row["correct"]:
+            by_kind.setdefault(_kind(row["question"]), []).append(row)
+    anchors = []
+    for kind, group in sorted(by_kind.items()):
+        if kind in covered:
+            continue
+        anchors.append(min(group, key=lambda row: len(row["report"])))
+    return anchors
+
+
+_OPTIMIZER_SYSTEM = """You rewrite the instructions of an equity-research analyst.
+
+The desk answers every question of a kind with one fixed formula. The formula is not written down. You can see it only by comparing the table, the analyst's number and the desk's number.
+
+Write the COMPLETE new instructions in plain prose. For every kind that is still wrong, state one general formula. A kind is the wording of the question (change, growth, a share of a total, by how much, average, ratio), not a company and not a row name.
+
+Rules:
+- For every kind, write the formula explicitly. A kind with no mistakes still needs its formula, copied from a correct example. Never write "keep the existing convention" or "unchanged".
+- Do not name a company, a year, or a line item from the examples.
+- Do not tell the analyst to round, to use fewer decimals, or to drop a remainder.
+- Percentages are plain numbers: 12.5 means 12.5 percent, not 0.125, unless the desk's own number shows otherwise.
+- The analyst's calculator will evaluate the formula, so write the formula with symbols, for example (later - earlier) / earlier * 100.
+- No markdown fence and no JSON. Instructions only."""
+
+
+def _optimizer_prompt(instructions: str, rows: list[dict], mistakes: list[dict], anchors: list[dict]) -> str:
+    counts: dict[str, list[int]] = {}
+    for row in rows:
+        bucket = counts.setdefault(_kind(row["question"]), [0, 0])
+        bucket[1] += 1
+        bucket[0] += row["correct"]
+    summary = "\n".join(
+        f"- {kind}: {hit}/{total} correct"
+        for kind, (hit, total) in sorted(counts.items())
+    )
+    examples = "\n\n".join(mistake_text(row) for row in mistakes)
+    solved = "\n\n".join(mistake_text(row) for row in anchors)
+    return (
+        f"CURRENT INSTRUCTIONS:\n{instructions}\n\n"
+        f"SCORE BY KIND ON LAST QUARTER:\n{summary}\n\n"
+        f"MISTAKES (one of each kind that is still wrong):\n{examples}\n\n"
+        f"ALREADY CORRECT (write the formula for these kinds too):\n{solved}\n\n"
+        "Rewrite the complete instructions."
+    )
 
 
 def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
@@ -97,8 +231,68 @@ def improve(llm: Any, llm_creative: Any, learn: list[dict], check: list[dict],
         {"round": 1, "check_score": 71.0, "kept": True, "instructions": "..."}
     """
     ### YOUR CODE HERE
-    history: list[dict] = []
-    return INITIAL_INSTRUCTIONS, history
+    # One question on check.json is 1 point. A gain of one question can be luck,
+    # so a rewrite is kept only when it gains at least two.
+    keep_margin = 2.0
+    best = INITIAL_INSTRUCTIONS
+    best_check, _ = score(llm, best, check)
+    history: list[dict] = [{
+        "round": 0,
+        "check_score": round(best_check, 2),
+        "kept": True,
+        "instructions": best,
+    }]
+    print(f"  start check {best_check:.1f}%  ({llm.calls()} calls)")
+    idle = 0
+
+    for round_number in range(1, max_rounds + 1):
+        # 80 + 1 + 100 calls per round. Stop before the shared 1,500 limit.
+        if llm.calls() > MAX_CALLS - (len(learn) + len(check) + 5):
+            break
+        _, learn_rows = score(llm, best, learn)
+        mistakes = _pick_mistakes(learn_rows)
+        anchors = _pick_anchors(learn_rows, mistakes)
+        if (not mistakes and not anchors) or best_check >= 97:
+            history.append({
+                "round": round_number,
+                "check_score": round(best_check, 2),
+                "kept": False,
+                "instructions": best,
+            })
+            break
+        proposal = _clean_instructions(ask(
+            llm_creative, _OPTIMIZER_SYSTEM,
+            _optimizer_prompt(best, learn_rows, mistakes, anchors),
+        ))
+        if len(proposal) < 80:
+            history.append({
+                "round": round_number,
+                "check_score": round(best_check, 2),
+                "kept": False,
+                "instructions": best,
+            })
+            idle += 1
+            if idle >= 2:
+                break
+            continue
+        new_check, _ = score(llm, proposal, check)
+        kept = new_check >= best_check + keep_margin
+        print(f"  round {round_number}: check {new_check:.1f}%  "
+              f"{'kept' if kept else 'discarded'}  ({llm.calls()} calls)")
+        history.append({
+            "round": round_number,
+            "check_score": round(new_check, 2),
+            "kept": kept,
+            "instructions": proposal,
+        })
+        if kept:
+            best, best_check = proposal, new_check
+            idle = 0
+        else:
+            idle += 1
+            if idle >= 2:
+                break
+    return best, history
 
 
 # Everything below is provided. No edits are needed.
